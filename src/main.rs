@@ -118,7 +118,7 @@ impl MagoApp {
         style.visuals.extreme_bg_color = Color32::from_rgb(12, 13, 15);
         style.visuals.faint_bg_color = PANEL;
         style.visuals.selection.bg_fill = Color32::from_rgb(25, 93, 64);
-        style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
         style.visuals.widgets.noninteractive.bg_fill = PANEL;
         style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
         style.visuals.widgets.inactive.bg_fill = PANEL_2;
@@ -448,7 +448,7 @@ impl MagoApp {
                         Vec2::new((clip.duration * scale - 2.0).max(8.0), 28.0));
                     painter.rect_filled(clip_rect, 4.0, kind.color());
                     if self.selected_clip == Some(i) {
-                        painter.rect_stroke(clip_rect, 4.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+                        painter.rect_stroke(clip_rect, 4.0, Stroke::new(2.0_f32, Color32::WHITE), egui::StrokeKind::Inside);
                     }
                     let name = self.project.media.get(clip.media_index)
                         .and_then(|m| m.path.file_name()).and_then(|n| n.to_str()).unwrap_or("Mídia");
@@ -631,13 +631,15 @@ impl eframe::App for MagoApp {
             });
         }
 
-        if let Some(message) = &self.notice {
+        if let Some(message) = self.notice.clone() {
+            let mut dismiss_notice = false;
             egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(message).size(11.0).color(ACCENT));
-                    if ui.small_button("×").clicked() { self.notice = None; }
+                    ui.label(RichText::new(&message).size(11.0).color(ACCENT));
+                    if ui.small_button("×").clicked() { dismiss_notice = true; }
                 });
             });
+            if dismiss_notice { self.notice = None; }
         }
         self.show_project_dialog(ctx);
     }
