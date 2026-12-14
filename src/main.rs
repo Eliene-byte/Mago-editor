@@ -560,14 +560,22 @@ impl eframe::App for MagoApp {
                     let painter = ui.painter_at(rect);
                     painter.rect_filled(rect, 3.0, Color32::from_rgb(7,8,10));
                     painter.rect_stroke(rect, 3.0, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
-                    let current = self.project.clips.iter().enumerate()
-                        .find(|(_, c)| self.playhead >= c.start && self.playhead <= c.start + c.duration);
-                    if let Some((_, clip)) = current {
+                    let current = self.project.clips.iter().find(|c| self.playhead >= c.start && self.playhead <= c.start + c.duration);
+                    if let Some(clip) = current {
                         if let Some(media) = self.project.media.get(clip.media_index) {
-                            let filename = media.path.file_name().and_then(|n| n.to_str()).unwrap_or("Mídia");
-                            painter.text(rect.center(), egui::Align2::CENTER_CENTER,
-                                format!("{}\n\nPrévia do arquivo: decodificação de vídeo em implementação", filename),
-                                FontId::proportional(15.0), TEXT);
+                            if let Some(texture) = &self.preview_texture {
+                                let image_size = texture.size_vec2();
+                                let fit = (rect.width() / image_size.x).min(rect.height() / image_size.y);
+                                let size = image_size * fit;
+                                let image_rect = egui::Rect::from_center_size(rect.center(), size);
+                                painter.image(texture.id(), image_rect,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                            } else {
+                                let filename = media.path.file_name().and_then(|n| n.to_str()).unwrap_or("Mídia");
+                                let message = self.preview_error.as_deref().unwrap_or("Preparando prévia com FFmpeg…");
+                                painter.text(rect.center(), egui::Align2::CENTER_CENTER,
+                                    format!("{filename}\n\n{message}"), FontId::proportional(14.0), TEXT);
+                            }
                         }
                     } else {
                         painter.text(rect.center(), egui::Align2::CENTER_CENTER,
