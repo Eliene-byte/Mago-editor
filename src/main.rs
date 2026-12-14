@@ -175,7 +175,7 @@ impl MagoApp {
         let Some(media) = self.project.media.get(clip.media_index) else { return; };
         if media.kind != MediaKind::Video && media.kind != MediaKind::Image { return; }
         let path = media.path.clone();
-        let source_time = (clip.source_in + (self.playhead - clip.start)).max(0.0);
+        let source_time = if media.kind == MediaKind::Image { 0.0 } else { (clip.source_in + (self.playhead - clip.start)).max(0.0) };
         let bucket = (source_time * 5.0).floor() as u32;
         let key = (path.clone(), bucket);
         if self.requested_frame.as_ref() == Some(&key) { return; }
@@ -217,6 +217,7 @@ impl MagoApp {
             let _ = (path, bucket);
         }
         self.request_preview_frame();
+        if self.frame_pending { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
     }
 
     fn import_media(&mut self) {
