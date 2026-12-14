@@ -35,3 +35,44 @@ jobs:
         run: cargo check
       - name: Build release
         run: cargo build --release
+
+  portable-windows:
+    name: Package portable Windows app
+    runs-on: windows-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows executable
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Assemble portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/MagoEditor | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/mago-editor.exe dist/MagoEditor/MagoEditor.exe
+          @"
+          MAGO EDITOR - PORTABLE WINDOWS
+
+          1. Extract this folder to any location.
+          2. Double-click MagoEditor.exe to run. No installer is required.
+
+          VIDEO PREVIEW REQUIREMENT
+          For video frame preview and accurate media duration, install FFmpeg
+          (including ffmpeg.exe and ffprobe.exe) and add its bin folder to PATH.
+          Restart Mago Editor after installing FFmpeg.
+
+          This build is a portable application package, not a complete media
+          runtime bundle. Audio playback, real-time playback and MP4 export are
+          not implemented in this development version.
+          "@ | Set-Content -Encoding UTF8 dist/MagoEditor/LEIA-ME.txt
+          Compress-Archive -Path dist/MagoEditor -DestinationPath dist/MagoEditor-Windows-x64-Portable.zip -Force
+      - name: Upload portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: MagoEditor-Windows-x64-Portable
+          path: dist/MagoEditor-Windows-x64-Portable.zip
+          if-no-files-found: error
+          retention-days: 30
