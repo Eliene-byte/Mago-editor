@@ -1,5 +1,7 @@
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
+use std::{path::{Path, PathBuf}, process::Command, time::Instant};
 
 const BG: Color32 = Color32::from_rgb(16, 17, 19);
 const PANEL: Color32 = Color32::from_rgb(29, 31, 34);
@@ -11,54 +13,85 @@ const ACCENT: Color32 = Color32::from_rgb(45, 205, 125);
 const VIDEO: Color32 = Color32::from_rgb(50, 126, 91);
 const AUDIO: Color32 = Color32::from_rgb(91, 106, 177);
 
-#[derive(Clone)]
-struct Project {
-    name: String,
-    resolution: String,
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum MediaKind { Video, Audio, Image, Other }
+
+impl MediaKind {
+    fn from_path(path: &Path) -> Self {
+        match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "wmv" => Self::Video,
+            "mp3" | "wav" | "aac" | "m4a" | "ogg" | "flac" => Self::Audio,
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => Self::Image,
+            _ => Self::Other,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self { Self::Video => "Vídeo", Self::Audio => "Áudio", Self::Image => "Imagem", Self::Other => "Arquivo" }
+    }
+    fn color(self) -> Color32 {
+        match self { Self::Video => VIDEO, Self::Audio => AUDIO, Self::Image => Color32::from_rgb(155, 119, 69), Self::Other => MUTED }
+    }
 }
 
-#[derive(Clone)]
-struct Clip {
-    name: String,
-    color: Color32,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MediaItem {
+    path: PathBuf,
+    kind: MediaKind,
     duration: f32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TimelineClip {
+    media_index: usize,
+    start: f32,
+    source_in: f32,
+    duration: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ProjectFile {
+    format_version: u32,
+    name: String,
+    width: u32,
+    height: u32,
+    media: Vec<MediaItem>,
+    clips: Vec<TimelineClip>,
+}
+
 struct MagoApp {
-    project: Option<Project>,
+    project: ProjectFile,
+    project_path: Option<PathBuf>,
     project_name: String,
     resolution: usize,
     show_new_project: bool,
     workspace: bool,
     active_tool: usize,
-    active_media_tab: usize,
-    selected_clip: usize,
+    selected_clip: Option<usize>,
     playhead: f32,
     zoom: f32,
     playing: bool,
-    clips: Vec<Clip>,
+    last_frame: Instant,
     notice: Option<String>,
 }
 
 impl Default for MagoApp {
     fn default() -> Self {
         Self {
-            project: None,
-            project_name: "Meu projeto".to_owned(),
+            project: ProjectFile {
+                format_version: 1, name: "Meu projeto".into(), width: 1920, height: 1080,
+                media: Vec::new(), clips: Vec::new(),
+            },
+            project_path: None,
+            project_name: "Meu projeto".into(),
             resolution: 1,
             show_new_project: false,
             workspace: false,
             active_tool: 0,
-            active_media_tab: 0,
-            selected_clip: 0,
-            playhead: 2.4,
+            selected_clip: None,
+            playhead: 0.0,
             zoom: 1.0,
             playing: false,
-            clips: vec![
-                Clip { name: "Cena_01.mp4".into(), color: VIDEO, duration: 5.0 },
-                Clip { name: "Cena_02.mp4".into(), color: Color32::from_rgb(62, 139, 105), duration: 4.0 },
-                Clip { name: "Trilha sonora.mp3".into(), color: AUDIO, duration: 8.0 },
-            ],
+            last_frame: Instant::now(),
             notice: None,
         }
     }
@@ -102,20 +135,137 @@ impl MagoApp {
         ui.label(RichText::new(text).size(11.0).strong().color(MUTED));
     }
 
+    fn probe_duration(path: &Path) -> f32 {
+        let output = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1"])
+            .arg(path).output();
+        if let Ok(output) = output {
+            if output.status.success() {
+                if let Ok(value) = String::from_utf8_lossy(&output.stdout).trim().parse::<f32>() {
+                    if value.is_finite() && value > 0.0 { return value; }
+                }
+            }
+        }
+        5.0
+    }
+
+    fn import_media(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Mídia", &["mp4","mov","mkv","avi","webm","m4v","mp3","wav","aac","m4a","ogg","flac","png","jpg","jpeg","webp","bmp","gif"])
+            .add_filter("Todos os arquivos", &["*"])
+            .pick_files();
+        if let Some(files) = picked {
+            let mut added = 0usize;
+            for path in files {
+                if self.project.media.iter().any(|m| m.path == path) { continue; }
+                let kind = MediaKind::from_path(&path);
+                let duration = if kind == MediaKind::Audio || kind == MediaKind::Video { Self::probe_duration(&path) } else { 5.0 };
+                self.project.media.push(MediaItem { path, kind, duration });
+                added += 1;
+            }
+            self.notice = Some(if added == 0 { "Nenhum arquivo novo foi importado.".into() }
+                else { format!("{added} arquivo(s) importado(s) para a biblioteca.") });
+        }
+    }
+
+    fn add_to_timeline(&mut self, media_index: usize) {
+        if let Some(media) = self.project.media.get(media_index) {
+            let start = self.project.clips.iter().map(|c| c.start + c.duration).fold(0.0_f32, f32::max);
+            self.project.clips.push(TimelineClip {
+                media_index, start, source_in: 0.0, duration: media.duration.max(0.5),
+            });
+            self.selected_clip = Some(self.project.clips.len() - 1);
+            self.notice = Some("Clipe adicionado à timeline.".into());
+        }
+    }
+
+    fn save_project(&mut self) {
+        let path = if let Some(path) = &self.project_path {
+            Some(path.clone())
+        } else {
+            rfd::FileDialog::new().set_file_name(format!("{}.mago", self.project.name))
+                .add_filter("Projeto Mago", &["mago"]).save_file()
+        };
+        if let Some(path) = path {
+            match serde_json::to_vec_pretty(&self.project)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string())) {
+                Ok(()) => {
+                    self.project_path = Some(path);
+                    self.notice = Some("Projeto salvo com sucesso.".into());
+                }
+                Err(error) => self.notice = Some(format!("Falha ao salvar projeto: {error}")),
+            }
+        }
+    }
+
+    fn open_project(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Projeto Mago", &["mago"]).pick_file() {
+            match std::fs::read(&path).map_err(|e| e.to_string())
+                .and_then(|bytes| serde_json::from_slice::<ProjectFile>(&bytes).map_err(|e| e.to_string())) {
+                Ok(project) if project.format_version == 1 => {
+                    self.project = project;
+                    self.project_path = Some(path);
+                    self.selected_clip = None;
+                    self.playhead = 0.0;
+                    self.workspace = true;
+                    self.notice = Some("Projeto aberto.".into());
+                }
+                Ok(_) => self.notice = Some("Versão de projeto não reconhecida.".into()),
+                Err(error) => self.notice = Some(format!("Não foi possível abrir: {error}")),
+            }
+        }
+    }
+
     fn create_project(&mut self) {
-        let resolutions = ["1280 × 720", "1920 × 1080", "2560 × 1440", "3840 × 2160"];
-        let name = self.project_name.trim();
-        if name.is_empty() {
+        let (width, height) = [(1280,720), (1920,1080), (2560,1440), (3840,2160)][self.resolution];
+        if self.project_name.trim().is_empty() {
             self.notice = Some("Digite um nome para o projeto.".into());
             return;
         }
-        self.project = Some(Project {
-            name: name.to_owned(),
-            resolution: resolutions[self.resolution].to_owned(),
-        });
+        self.project = ProjectFile {
+            format_version: 1, name: self.project_name.trim().into(), width, height,
+            media: Vec::new(), clips: Vec::new(),
+        };
+        self.project_path = None;
         self.workspace = true;
         self.show_new_project = false;
-        self.notice = None;
+        self.playhead = 0.0;
+        self.selected_clip = None;
+    }
+
+    fn split_selected(&mut self) {
+        let Some(index) = self.selected_clip else { return; };
+        let Some(clip) = self.project.clips.get(index).cloned() else { return; };
+        let local = self.playhead - clip.start;
+        if local < 0.15 || local > clip.duration - 0.15 {
+            self.notice = Some("Posicione o cursor dentro do clipe para dividi-lo.".into());
+            return;
+        }
+        let right = TimelineClip {
+            media_index: clip.media_index,
+            start: clip.start + local,
+            source_in: clip.source_in + local,
+            duration: clip.duration - local,
+        };
+        self.project.clips[index].duration = local;
+        self.project.clips.insert(index + 1, right);
+        self.selected_clip = Some(index + 1);
+        self.notice = Some("Clipe dividido.".into());
+    }
+
+    fn delete_selected(&mut self) {
+        if let Some(index) = self.selected_clip {
+            if index < self.project.clips.len() {
+                self.project.clips.remove(index);
+                self.selected_clip = if self.project.clips.is_empty() { None }
+                    else { Some(index.min(self.project.clips.len() - 1)) };
+            }
+        }
+    }
+
+    fn duration(&self) -> f32 {
+        self.project.clips.iter().map(|c| c.start + c.duration).fold(0.0_f32, f32::max).max(10.0)
     }
 
     fn show_project_dialog(&mut self, ctx: &egui::Context) {
@@ -123,8 +273,7 @@ impl MagoApp {
         egui::Window::new("Novo projeto").collapsible(false).resizable(false)
             .default_width(350.0).show(ctx, |ui| {
                 ui.label("Nome do projeto");
-                ui.add(egui::TextEdit::singleline(&mut self.project_name)
-                    .desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::singleline(&mut self.project_name).desired_width(f32::INFINITY));
                 ui.add_space(8.0);
                 ui.label("Resolução");
                 egui::ComboBox::from_id_salt("resolution")
@@ -144,116 +293,103 @@ impl MagoApp {
 
     fn media_library(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (i, tab) in ["Mídia", "Áudio", "Texto", "Stickers", "Efeitos", "Transições", "Filtros"].iter().enumerate() {
-                let selected = self.active_media_tab == i;
-                let color = if selected { ACCENT } else { MUTED };
-                if ui.selectable_label(selected, RichText::new(*tab).size(11.0).color(color)).clicked() {
-                    self.active_media_tab = i;
-                }
-            }
+            ui.label(RichText::new("Arquivos do projeto").strong().color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if Self::accent_button(ui, "＋ Importar").clicked() { self.import_media(); }
+            });
         });
         ui.separator();
-        match self.active_media_tab {
-            0 => {
-                ui.horizontal(|ui| {
-                    if Self::accent_button(ui, "＋ Importar").clicked() {
-                        self.notice = Some("Importação real de arquivos será conectada ao motor de mídia na próxima etapa.".into());
-                    }
-                    let _ = Self::button(ui, "▦ Biblioteca");
-                });
-                ui.add_space(8.0);
-                ui.label(RichText::new("Biblioteca do projeto").strong().color(TEXT));
-                ui.add_space(5.0);
-                for (name, meta, color) in [
-                    ("Cena_01.mp4", "Vídeo • 00:05", VIDEO),
-                    ("Cena_02.mp4", "Vídeo • 00:04", Color32::from_rgb(62, 139, 105)),
-                    ("Trilha sonora.mp3", "Áudio • 00:08", AUDIO),
-                ] {
+        if self.project.media.is_empty() {
+            ui.add_space(20.0);
+            ui.label(RichText::new("Sua biblioteca está vazia.").color(MUTED));
+            ui.label(RichText::new("Importe vídeos, imagens ou áudios para começar.").size(11.0).color(MUTED));
+        } else {
+            let mut add_index = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (index, media) in self.project.media.iter().enumerate() {
                     egui::Frame::new().fill(PANEL_2).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::new(54.0, 34.0), egui::Sense::hover());
-                            ui.painter().rect_filled(r, 4.0, color);
-                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "▶", FontId::proportional(15.0), TEXT);
+                            let (rect, _) = ui.allocate_exact_size(Vec2::new(43.0, 34.0), egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 4.0, media.kind.color());
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
+                                if media.kind == MediaKind::Audio { "♫" } else if media.kind == MediaKind::Image { "▧" } else { "▶" },
+                                FontId::proportional(15.0), TEXT);
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(name).size(11.0).color(TEXT));
-                                ui.label(RichText::new(meta).size(10.0).color(MUTED));
+                                let name = media.path.file_name().and_then(|n| n.to_str()).unwrap_or("Arquivo");
+                                ui.label(RichText::new(name).size(10.5).color(TEXT));
+                                ui.label(RichText::new(format!("{} • {:.1}s", media.kind.label(), media.duration)).size(9.0).color(MUTED));
                             });
-                            if ui.small_button("＋").clicked() {
-                                self.clips.push(Clip { name: name.into(), color, duration: 4.0 });
-                            }
+                            if ui.small_button("＋").on_hover_text("Adicionar à timeline").clicked() { add_index = Some(index); }
                         });
                     });
                 }
-            }
-            _ => {
-                ui.add_space(18.0);
-                ui.label(RichText::new(format!("{}: biblioteca pronta para receber recursos.", ["", "Áudio", "Texto", "Stickers", "Efeitos", "Transições", "Filtros"][self.active_media_tab])).color(MUTED));
-                ui.label(RichText::new("Os painéis já estão organizados; os pacotes de conteúdo serão adicionados em etapas.").size(11.0).color(MUTED));
-            }
+            });
+            if let Some(index) = add_index { self.add_to_timeline(index); }
         }
     }
 
     fn timeline(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Linha do tempo").strong().color(TEXT));
-            ui.separator();
-            let _ = Self::button(ui, "↶");
-            let _ = Self::button(ui, "↷");
-            let _ = Self::button(ui, "✂ Dividir");
-            let _ = Self::button(ui, "⌫ Excluir");
+            if Self::button(ui, "✂ Dividir").clicked() { self.split_selected(); }
+            if Self::button(ui, "⌫ Excluir").clicked() { self.delete_selected(); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("＋").clicked() { self.zoom = (self.zoom + 0.15).min(2.5); }
+                if ui.small_button("＋").clicked() { self.zoom = (self.zoom + 0.15).min(3.0); }
                 ui.label(RichText::new(format!("{:.0}%", self.zoom * 100.0)).size(10.0).color(MUTED));
-                if ui.small_button("－").clicked() { self.zoom = (self.zoom - 0.15).max(0.5); }
+                if ui.small_button("－").clicked() { self.zoom = (self.zoom - 0.15).max(0.4); }
             });
         });
         ui.separator();
         ui.horizontal(|ui| {
-            ui.set_min_height(116.0);
+            ui.set_min_height(105.0);
             ui.vertical(|ui| {
-                ui.add_space(17.0);
-                for track in ["Vídeo 1", "Áudio 1"] {
-                    ui.add_sized([67.0, 34.0], egui::Label::new(RichText::new(track).size(10.0).color(MUTED)));
-                }
+                ui.add_space(18.0);
+                ui.add_sized([65.0, 35.0], egui::Label::new(RichText::new("Vídeo 1").size(10.0).color(MUTED)));
+                ui.add_sized([65.0, 35.0], egui::Label::new(RichText::new("Áudio 1").size(10.0).color(MUTED)));
             });
             ui.vertical(|ui| {
-                let width = (ui.available_width() - 8.0).max(300.0);
-                let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 105.0), egui::Sense::click_and_drag());
+                let width = (ui.available_width() - 4.0).max(250.0);
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 94.0), egui::Sense::click_and_drag());
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 4.0, Color32::from_rgb(20, 22, 24));
-                for i in 0..=12 {
-                    let x = rect.left() + (i as f32 / 12.0) * rect.width();
+                let seconds = (width / (45.0 * self.zoom)).max(8.0).min(120.0);
+                for i in 0..=(seconds as usize) {
+                    let x = rect.left() + (i as f32 / seconds) * rect.width();
                     painter.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0, Color32::from_rgb(39, 42, 46)));
-                    if i < 12 {
-                        painter.text(egui::pos2(x + 3.0, rect.top() + 3.0), egui::Align2::LEFT_TOP,
-                            format!("{}s", i), FontId::proportional(9.0), MUTED);
+                    if i % 2 == 0 {
+                        painter.text(egui::pos2(x + 3.0, rect.top() + 2.0), egui::Align2::LEFT_TOP,
+                            format!("{i}s"), FontId::proportional(9.0), MUTED);
                     }
                 }
-                let mut x = rect.left() + 3.0;
-                let scale = 34.0 * self.zoom;
-                for (i, clip) in self.clips.iter().enumerate() {
-                    let y = if clip.color == AUDIO { rect.top() + 65.0 } else { rect.top() + 23.0 };
-                    let w = (clip.duration * scale).max(42.0);
-                    let clip_rect = egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(w - 3.0, 30.0));
-                    painter.rect_filled(clip_rect, 4.0, clip.color);
-                    if i == self.selected_clip {
+                let scale = rect.width() / seconds;
+                let mut clicked_clip = None;
+                for (i, clip) in self.project.clips.iter().enumerate() {
+                    let kind = self.project.media.get(clip.media_index).map(|m| m.kind).unwrap_or(MediaKind::Other);
+                    let y = if kind == MediaKind::Audio { rect.top() + 59.0 } else { rect.top() + 23.0 };
+                    let clip_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + clip.start * scale, y),
+                        Vec2::new((clip.duration * scale - 2.0).max(8.0), 28.0));
+                    painter.rect_filled(clip_rect, 4.0, kind.color());
+                    if self.selected_clip == Some(i) {
                         painter.rect_stroke(clip_rect, 4.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
                     }
-                    painter.text(clip_rect.left_center() + Vec2::new(6.0, 0.0), egui::Align2::LEFT_CENTER,
-                        clip.name.as_str(), FontId::proportional(9.0), Color32::WHITE);
+                    let name = self.project.media.get(clip.media_index)
+                        .and_then(|m| m.path.file_name()).and_then(|n| n.to_str()).unwrap_or("Mídia");
+                    painter.text(clip_rect.left_center() + Vec2::new(5.0, 0.0), egui::Align2::LEFT_CENTER,
+                        name, FontId::proportional(9.0), Color32::WHITE);
                     if response.clicked() && response.interact_pointer_pos().is_some_and(|p| clip_rect.contains(p)) {
-                        self.selected_clip = i;
+                        clicked_clip = Some(i);
                     }
-                    x += w;
+                }
+                if let Some(index) = clicked_clip { self.selected_clip = Some(index); }
+                if response.dragged() || (response.clicked() && clicked_clip.is_none()) {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        self.playhead = ((pointer.x - rect.left()) / scale).clamp(0.0, seconds);
+                    }
                 }
                 let px = rect.left() + self.playhead * scale;
                 painter.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], Stroke::new(2.0, Color32::from_rgb(255, 83, 83)));
                 painter.circle_filled(egui::pos2(px, rect.top() + 2.0), 4.0, Color32::from_rgb(255, 83, 83));
-                if response.dragged() || response.clicked() {
-                    if let Some(pointer) = response.interact_pointer_pos() {
-                        self.playhead = ((pointer.x - rect.left()) / scale).max(0.0);
-                    }
-                }
             });
         });
     }
@@ -261,154 +397,154 @@ impl MagoApp {
 
 impl eframe::App for MagoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.playing {
+            let now = Instant::now();
+            self.playhead += now.duration_since(self.last_frame).as_secs_f32();
+            if self.playhead >= self.duration() { self.playhead = 0.0; }
+            self.last_frame = now;
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else {
+            self.last_frame = Instant::now();
+        }
+
         if self.workspace {
-            egui::TopBottomPanel::top("editor_top").exact_height(48.0).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| {
+            egui::TopBottomPanel::top("editor_top").exact_height(48.0)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if Self::button(ui, "‹ Início").clicked() { self.workspace = false; }
+                    if Self::button(ui, "‹ Início").clicked() { self.workspace = false; self.playing = false; }
                     ui.separator();
                     ui.label(RichText::new("M").size(21.0).strong().color(ACCENT));
                     ui.label(RichText::new("MAGO").strong().color(TEXT));
                     ui.separator();
-                    ui.label(RichText::new(self.project.as_ref().map(|p| p.name.as_str()).unwrap_or("Projeto sem nome")).color(TEXT));
-                    ui.label(RichText::new("•").color(MUTED));
-                    ui.label(RichText::new(self.project.as_ref().map(|p| p.resolution.as_str()).unwrap_or("1920 × 1080")).size(10.0).color(MUTED));
+                    ui.label(RichText::new(&self.project.name).color(TEXT));
+                    ui.label(RichText::new(format!("{} × {}", self.project.width, self.project.height)).size(10.0).color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if Self::accent_button(ui, "Exportar").clicked() { self.notice = Some("O painel de exportação será conectado ao renderizador nas próximas etapas.".into()); }
-                        let _ = Self::button(ui, "Compartilhar");
-                        let _ = Self::button(ui, "Salvar");
+                        if Self::accent_button(ui, "Exportar").clicked() {
+                            self.notice = Some("Exportação será habilitada quando o renderizador FFmpeg for integrado.".into());
+                        }
+                        if Self::button(ui, "Salvar").clicked() { self.save_project(); }
+                        if Self::button(ui, "Abrir").clicked() { self.open_project(); }
                     });
                 });
             });
-            egui::TopBottomPanel::bottom("timeline_panel").resizable(true).default_height(205.0).min_height(145.0).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(10))).show(ctx, |ui| self.timeline(ui));
-            egui::SidePanel::left("tools").exact_width(76.0).resizable(false).frame(egui::Frame::new().fill(Color32::from_rgb(23, 25, 28)).inner_margin(egui::Margin::same(6))).show(ctx, |ui| {
-                for (i, (symbol, name)) in [("▧", "Mídia"), ("♫", "Áudio"), ("T", "Texto"), ("✧", "Stickers"), ("◇", "Efeitos"), ("⇄", "Transições"), ("◐", "Filtros")].iter().enumerate() {
+            egui::TopBottomPanel::bottom("timeline_panel").resizable(true).default_height(205.0).min_height(145.0)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(10)))
+                .show(ctx, |ui| self.timeline(ui));
+            egui::SidePanel::left("tools").exact_width(76.0).resizable(false)
+                .frame(egui::Frame::new().fill(Color32::from_rgb(23, 25, 28)).inner_margin(egui::Margin::same(6)))
+                .show(ctx, |ui| {
+                for (i, (symbol, name)) in [("▧","Mídia"),("♫","Áudio"),("T","Texto"),("✧","Stickers"),("◇","Efeitos"),("⇄","Transições"),("◐","Filtros")].iter().enumerate() {
                     let active = self.active_tool == i;
                     let color = if active { ACCENT } else { MUTED };
-                    if ui.add_sized([62.0, 54.0], egui::Button::new(egui::RichText::new(format!("{}\n{}", symbol, name)).size(10.0).color(color)).fill(if active { Color32::from_rgb(31, 55, 43) } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(6.0)).clicked() {
+                    if ui.add_sized([62.0, 54.0], egui::Button::new(RichText::new(format!("{symbol}\n{name}")).size(10.0).color(color))
+                        .fill(if active { Color32::from_rgb(31,55,43) } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(6.0)).clicked() {
                         self.active_tool = i;
-                        self.active_media_tab = i;
                     }
                 }
             });
-            egui::SidePanel::left("media_panel").exact_width(270.0).resizable(true).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(10))).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Biblioteca").strong().color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { let _ = ui.small_button("•••"); });
-                });
-                self.media_library(ui);
-            });
-            egui::SidePanel::right("inspector").exact_width(245.0).resizable(true).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(12))).show(ctx, |ui| {
+            egui::SidePanel::left("media_panel").exact_width(275.0).resizable(true)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(10)))
+                .show(ctx, |ui| self.media_library(ui));
+            egui::SidePanel::right("inspector").exact_width(235.0).resizable(true)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(12))).show(ctx, |ui| {
                 ui.label(RichText::new("Detalhes").strong().size(14.0).color(TEXT));
                 ui.separator();
-                if let Some(clip) = self.clips.get(self.selected_clip) {
-                    ui.label(RichText::new(&clip.name).strong().color(ACCENT));
-                    ui.add_space(8.0);
-                    Self::label(ui, "TRANSFORMAÇÃO");
-                    ui.label("Posição");
-                    ui.horizontal(|ui| { let mut x = 0.0; let mut y = 0.0; ui.add(egui::DragValue::new(&mut x).prefix("X ")); ui.add(egui::DragValue::new(&mut y).prefix("Y ")); });
-                    ui.label("Escala");
-                    let mut scale = 100.0;
-                    ui.add(egui::Slider::new(&mut scale, 0.0..=300.0).suffix("%"));
-                    ui.label("Rotação");
-                    let mut rotation = 0.0;
-                    ui.add(egui::Slider::new(&mut rotation, -180.0..=180.0).suffix("°"));
-                    ui.add_space(14.0);
-                    Self::label(ui, "ÁUDIO");
-                    let mut volume = 100.0;
-                    ui.add(egui::Slider::new(&mut volume, 0.0..=200.0).suffix("%"));
-                    ui.add_space(12.0);
-                    Self::label(ui, "VELOCIDADE");
-                    let mut speed = 1.0;
-                    ui.add(egui::Slider::new(&mut speed, 0.25..=4.0).suffix("x"));
+                if let Some(index) = self.selected_clip {
+                    if let Some(clip) = self.project.clips.get(index) {
+                        let name = self.project.media.get(clip.media_index).and_then(|m| m.path.file_name()).and_then(|n| n.to_str()).unwrap_or("Clipe");
+                        ui.label(RichText::new(name).strong().color(ACCENT));
+                        ui.add_space(8.0);
+                        Self::label(ui, "CLIPE");
+                        ui.label(format!("Início: {:.2}s", clip.start));
+                        ui.label(format!("Duração: {:.2}s", clip.duration));
+                        ui.label(format!("Origem: {:.2}s", clip.source_in));
+                    }
                 } else {
-                    ui.label(RichText::new("Selecione um clipe na timeline para editar suas propriedades.").color(MUTED));
+                    ui.label(RichText::new("Selecione um clipe na timeline.").color(MUTED));
                 }
+                ui.add_space(14.0);
+                Self::label(ui, "PROJETO");
+                ui.label(format!("{} × {}", self.project.width, self.project.height));
+                ui.label(format!("{} arquivo(s) na biblioteca", self.project.media.len()));
             });
             egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(14))).show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Pré-visualização").strong().color(TEXT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let _ = Self::button(ui, "Ajustar");
-                            ui.label(RichText::new("16:9").size(10.0).color(MUTED));
+                            ui.label(RichText::new(format!("{}:{}", (self.playhead/60.0) as u32, (self.playhead as u32)%60)).monospace().color(MUTED));
                         });
                     });
                     ui.add_space(8.0);
                     let available = ui.available_size();
-                    let h = (available.y - 65.0).min(available.x * 0.5625).max(150.0);
-                    let w = h * 16.0 / 9.0;
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w.min(available.x), h), egui::Sense::hover());
+                    let h = (available.y - 65.0).min(available.x * 0.5625).max(120.0);
+                    let w = (h * self.project.width as f32 / self.project.height.max(1) as f32).min(available.x);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
                     let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, 3.0, Color32::from_rgb(7, 8, 10));
+                    painter.rect_filled(rect, 3.0, Color32::from_rgb(7,8,10));
                     painter.rect_stroke(rect, 3.0, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
-                    painter.circle_filled(rect.center(), 25.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
-                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "▶", FontId::proportional(24.0), TEXT);
+                    let current = self.project.clips.iter().enumerate()
+                        .find(|(_, c)| self.playhead >= c.start && self.playhead <= c.start + c.duration);
+                    if let Some((_, clip)) = current {
+                        if let Some(media) = self.project.media.get(clip.media_index) {
+                            let filename = media.path.file_name().and_then(|n| n.to_str()).unwrap_or("Mídia");
+                            painter.text(rect.center(), egui::Align2::CENTER_CENTER,
+                                format!("{}\n\nPrévia do arquivo: decodificação de vídeo em implementação", filename),
+                                FontId::proportional(15.0), TEXT);
+                        }
+                    } else {
+                        painter.text(rect.center(), egui::Align2::CENTER_CENTER,
+                            "Adicione um clipe à timeline", FontId::proportional(15.0), MUTED);
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{:02}:{:02}", (self.playhead / 60.0) as u32, self.playhead as u32 % 60)).monospace().color(TEXT));
                         if Self::button(ui, "⏮").clicked() { self.playhead = 0.0; }
-                        if Self::accent_button(ui, if self.playing { "Ⅱ" } else { "▶" }).clicked() { self.playing = !self.playing; }
-                        if Self::button(ui, "⏭").clicked() { self.playhead += 1.0; }
-                        ui.label(RichText::new("00:17").monospace().size(11.0).color(MUTED));
+                        if Self::accent_button(ui, if self.playing { "Ⅱ Pausar" } else { "▶ Reproduzir" }).clicked() {
+                            self.playing = !self.playing;
+                            self.last_frame = Instant::now();
+                        }
+                        if Self::button(ui, "⏭").clicked() { self.playhead = (self.playhead + 1.0).min(self.duration()); }
                     });
                 });
             });
         } else {
-            egui::TopBottomPanel::top("home_top").exact_height(56.0).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(18, 0))).show(ctx, |ui| {
+            egui::TopBottomPanel::top("home_top").exact_height(56.0)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(18,0))).show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("M").size(25.0).strong().color(ACCENT));
                     ui.label(RichText::new("MAGO EDITOR").size(16.0).strong().color(TEXT));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if Self::accent_button(ui, "＋ Novo projeto").clicked() { self.show_new_project = true; }
-                        ui.label(RichText::new("EDITOR DE VÍDEO").size(10.0).color(MUTED));
+                        if Self::button(ui, "Abrir projeto").clicked() { self.open_project(); }
                     });
                 });
-            });
-            egui::SidePanel::left("home_sidebar").exact_width(190.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(14))).show(ctx, |ui| {
-                Self::label(ui, "WORKSPACE");
-                ui.add_space(10.0);
-                let _ = ui.selectable_label(true, "⌂   Início");
-                let _ = ui.selectable_label(false, "▤   Projetos");
-                let _ = ui.selectable_label(false, "✧   Modelos");
-                ui.add_space(20.0);
-                Self::label(ui, "BIBLIOTECA");
-                let _ = ui.selectable_label(false, "▧   Mídia");
-                let _ = ui.selectable_label(false, "♫   Áudio");
             });
             egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(28))).show(ctx, |ui| {
-                ui.label(RichText::new("Edite como quiser.").size(28.0).strong().color(TEXT));
-                ui.label(RichText::new("Uma experiência de edição completa, com um fluxo simples e direto.").color(MUTED));
+                ui.label(RichText::new("Seu estúdio de edição.").size(28.0).strong().color(TEXT));
+                ui.label(RichText::new("Importe seus arquivos, organize a timeline e salve seu projeto.").color(MUTED));
                 ui.add_space(24.0);
-                egui::Frame::new().fill(Color32::from_rgb(25, 43, 34)).stroke(Stroke::new(1.0, Color32::from_rgb(45, 89, 62))).corner_radius(12.0).inner_margin(egui::Margin::same(24)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("MAGO STUDIO").size(10.0).strong().color(ACCENT));
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Sua próxima edição\ncomeça agora.").size(25.0).strong().color(TEXT));
-                            ui.add_space(10.0);
-                            if Self::accent_button(ui, "Criar novo projeto  →").clicked() { self.show_new_project = true; }
-                        });
-                    });
+                egui::Frame::new().fill(Color32::from_rgb(25,43,34)).stroke(Stroke::new(1.0, Color32::from_rgb(45,89,62)))
+                    .corner_radius(12.0).inner_margin(egui::Margin::same(24)).show(ui, |ui| {
+                    ui.label(RichText::new("MAGO STUDIO").size(10.0).strong().color(ACCENT));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Sua próxima edição\ncomeça agora.").size(25.0).strong().color(TEXT));
+                    ui.add_space(10.0);
+                    if Self::accent_button(ui, "Criar novo projeto  →").clicked() { self.show_new_project = true; }
                 });
-                ui.add_space(24.0);
-                ui.label(RichText::new("Projetos recentes").size(18.0).strong().color(TEXT));
-                ui.add_space(10.0);
-                if let Some(project) = &self.project {
-                    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)).corner_radius(8.0).inner_margin(14.0).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("▶").size(22.0).color(ACCENT));
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&project.name).strong().color(TEXT));
-                                ui.label(RichText::new(&project.resolution).size(10.0).color(MUTED));
-                            });
-                            if Self::button(ui, "Abrir").clicked() { self.workspace = true; }
-                        });
+                ui.add_space(22.0);
+                ui.label(RichText::new("Projeto atual").size(18.0).strong().color(TEXT));
+                if self.project_path.is_some() || !self.project.media.is_empty() || !self.project.clips.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&self.project.name).strong().color(TEXT));
+                        if Self::button(ui, "Continuar editando").clicked() { self.workspace = true; }
+                        if Self::button(ui, "Salvar").clicked() { self.save_project(); }
                     });
                 } else {
-                    ui.label(RichText::new("Nenhum projeto ainda. Crie um para abrir o editor.").color(MUTED));
+                    ui.label(RichText::new("Nenhum projeto aberto.").color(MUTED));
                 }
             });
         }
+
         if let Some(message) = &self.notice {
             egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -423,10 +559,8 @@ impl eframe::App for MagoApp {
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Mago Editor")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1100.0, 700.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Mago Editor")
+            .with_inner_size([1440.0, 900.0]).with_min_inner_size([1100.0, 700.0]),
         ..Default::default()
     };
     eframe::run_native("Mago Editor", options, Box::new(|cc| Ok(Box::new(MagoApp::new(cc)))))
