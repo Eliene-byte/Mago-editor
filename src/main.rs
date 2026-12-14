@@ -1,7 +1,7 @@
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
-use std::{path::{Path, PathBuf}, process::Command, time::Instant};
+use std::{path::{Path, PathBuf}, process::Command, sync::mpsc::{self, Receiver}, thread, time::Instant};
 
 const BG: Color32 = Color32::from_rgb(16, 17, 19);
 const PANEL: Color32 = Color32::from_rgb(29, 31, 34);
@@ -71,6 +71,12 @@ struct MagoApp {
     zoom: f32,
     playing: bool,
     last_frame: Instant,
+    frame_rx: Receiver<(PathBuf, u32, Result<egui::ColorImage, String>)>,
+    frame_sender: Option<mpsc::Sender<(PathBuf, u32, Result<egui::ColorImage, String>)>>,
+    frame_pending: bool,
+    requested_frame: Option<(PathBuf, u32)>,
+    preview_texture: Option<egui::TextureHandle>,
+    preview_error: Option<String>,
     notice: Option<String>,
 }
 
@@ -92,6 +98,12 @@ impl Default for MagoApp {
             zoom: 1.0,
             playing: false,
             last_frame: Instant::now(),
+            frame_rx: mpsc::channel().1,
+            frame_sender: None,
+            frame_pending: false,
+            requested_frame: None,
+            preview_texture: None,
+            preview_error: None,
             notice: None,
         }
     }
@@ -118,7 +130,11 @@ impl MagoApp {
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(10.0, 7.0);
         cc.egui_ctx.set_style(style);
-        Self::default()
+        let mut app = Self::default();
+        let (tx, rx) = mpsc::channel();
+        app.frame_rx = rx;
+        app.frame_sender = Some(tx);
+        app
     }
 
     fn button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -147,6 +163,60 @@ impl MagoApp {
             }
         }
         5.0
+    }
+
+    fn request_preview_frame(&mut self) {
+        if self.frame_pending { return; }
+        let Some(clip) = self.project.clips.iter().find(|c| self.playhead >= c.start && self.playhead <= c.start + c.duration) else {
+            self.preview_texture = None;
+            self.requested_frame = None;
+            return;
+        };
+        let Some(media) = self.project.media.get(clip.media_index) else { return; };
+        if media.kind != MediaKind::Video && media.kind != MediaKind::Image { return; }
+        let path = media.path.clone();
+        let source_time = (clip.source_in + (self.playhead - clip.start)).max(0.0);
+        let bucket = (source_time * 5.0).floor() as u32;
+        let key = (path.clone(), bucket);
+        if self.requested_frame.as_ref() == Some(&key) { return; }
+        let Some(sender) = self.frame_sender.clone() else { return; };
+        self.frame_pending = true;
+        self.requested_frame = Some(key.clone());
+        thread::spawn(move || {
+            let result = (|| -> Result<egui::ColorImage, String> {
+                let output = Command::new("ffmpeg")
+                    .args(["-hide_banner", "-loglevel", "error", "-ss"])
+                    .arg(format!("{source_time:.3}"))
+                    .arg("-i").arg(&path)
+                    .args(["-frames:v", "1", "-vf", "scale=1280:720:force_original_aspect_ratio=decrease", "-f", "image2pipe", "-vcodec", "png", "pipe:1"])
+                    .output().map_err(|e| format!("Não foi possível iniciar o FFmpeg: {e}. Instale FFmpeg e adicione-o ao PATH."))?;
+                if !output.status.success() || output.stdout.is_empty() {
+                    return Err("O FFmpeg não conseguiu decodificar este quadro.".into());
+                }
+                let image = image::load_from_memory(&output.stdout)
+                    .map_err(|e| format!("Falha ao ler quadro decodificado: {e}"))?
+                    .to_rgba8();
+                let size = [image.width() as usize, image.height() as usize];
+                Ok(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()))
+            })();
+            let _ = sender.send((path, bucket, result));
+        });
+    }
+
+    fn update_preview_engine(&mut self, ctx: &egui::Context) {
+        while let Ok((path, bucket, result)) = self.frame_rx.try_recv() {
+            self.frame_pending = false;
+            match result {
+                Ok(image) => {
+                    self.preview_texture = Some(ctx.load_texture("mago-preview", image, egui::TextureOptions::LINEAR));
+                    self.preview_error = None;
+                }
+                Err(error) => self.preview_error = Some(error),
+            }
+            // The next update can request a newer frame if playback advanced.
+            let _ = (path, bucket);
+        }
+        self.request_preview_frame();
     }
 
     fn import_media(&mut self) {
@@ -205,6 +275,9 @@ impl MagoApp {
                 .and_then(|bytes| serde_json::from_slice::<ProjectFile>(&bytes).map_err(|e| e.to_string())) {
                 Ok(project) if project.format_version == 1 => {
                     self.project = project;
+                    self.preview_texture = None;
+                    self.requested_frame = None;
+                    self.preview_error = None;
                     self.project_path = Some(path);
                     self.selected_clip = None;
                     self.playhead = 0.0;
@@ -223,6 +296,9 @@ impl MagoApp {
             self.notice = Some("Digite um nome para o projeto.".into());
             return;
         }
+        self.preview_texture = None;
+        self.requested_frame = None;
+        self.preview_error = None;
         self.project = ProjectFile {
             format_version: 1, name: self.project_name.trim().into(), width, height,
             media: Vec::new(), clips: Vec::new(),
@@ -408,6 +484,7 @@ impl eframe::App for MagoApp {
         }
 
         if self.workspace {
+            self.update_preview_engine(ctx);
             egui::TopBottomPanel::top("editor_top").exact_height(48.0)
                 .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(12, 5))).show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
