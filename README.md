@@ -15,6 +15,16 @@ A lightweight desktop video editor foundation built with Rust and egui.
 - Save and reopen editable `.mago` project files.
 - Configurable project resolution.
 
+## Portable Windows executable
+
+The GitHub Actions workflow creates a Windows x64 portable ZIP named
+`MagoEditor-Windows-x64-Portable.zip`. Extract it and run `MagoEditor.exe`;
+no installer is used. The package is published as a workflow artifact for
+30 days after a successful build.
+
+FFmpeg is not bundled. Install FFmpeg separately and add its `bin` folder
+to PATH to enable video frame preview and accurate media duration.
+
 ## FFmpeg requirement
 
 Install a recent FFmpeg build that includes both **ffmpeg** and **ffprobe**, and make sure both commands are available through your system PATH. Restart Mago Editor after installation.
